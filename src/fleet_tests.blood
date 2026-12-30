@@ -1,0 +1,192 @@
+/// The readings below are laid out like real `/proc` files, heavy-run line entries and task rows. The
+/// ids, names, titles and paths in them are invented.
+namespace fleet_top
+
+priv const CREW_SCOPE: str = "0::/user.slice/user-1000.slice/user@1000.service/infinitary.slice/infinitary-crew.slice/infinitary-crew-1a2b3c4d.slice/infinitary-task-1a2b3c4d-0a0b0c0d.scope\n"
+priv const RUN_SCOPE: str = "0::/user.slice/user-1000.slice/user@1000.service/infinitary.slice/infinitary-crew.slice/infinitary-crew-5e6f7a8b.slice/infinitary-task-5e6f7a8b-0e0f1a1b.scope\n"
+priv const APP_SCOPE: str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-infinitary.slice/app-infinitary-43000.scope\n"
+priv const BOX_SCOPE: str = "0::/system.slice/docker-4be1c8d9f7a2603b5e4d1c0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b.scope\n"
+priv const DESK_SCOPE: str = "0::/user.slice/user-1000.slice/session-1.scope\n"
+priv const HOLDS: str = "[{\"id\":\"aaaa1111\",\"taskId\":\"5e6f7a8b\",\"demand\":{\"cpu\":2,\"memoryBytes\":4294967296},\"pid\":814750,\"state\":\"running\",\"joined\":1798657227240,\"owned\":true,\"admitted\":1798659596349,\"launch\":{\"pid\":1582679,\"started\":\"linux:472471\"}},{\"id\":\"bbbb2222\",\"taskId\":\"5e6f7a8b\",\"demand\":{\"cpu\":6,\"memoryBytes\":14680064000},\"pid\":61697,\"state\":\"waiting\",\"joined\":1798633479849,\"owned\":true}]"
+priv const TASKS: str = "[{\"id\":\"1a2b3c4d\",\"key\":\"PIC-3\",\"short_title\":\"Album view\",\"title\":\"Show albums in a grid\",\"assignee\":\"crewmate 1\",\"model\":\"anthropic-claude/claude-opus-5-6\",\"activity\":\"running\",\"note\":\"The grid is being built.\"},{\"id\":\"5e6f7a8b\",\"key\":\"PIC-7\",\"short_title\":\"Search limit\",\"title\":\"Limit the search results\",\"assignee\":\"crewmate 2\",\"model\":\"anthropic-claude/claude-opus-5-6\",\"activity\":\"idle\",\"note\":null}]"
+priv const BOXES: str = "4be1c8d9f7a2603b5e4d1c0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b\tpic7-pg\tpostgres:17\n"
+
+priv fn stat_line(pid: u64, comm: str, parent: u64, ticks: u64, started: u64) -> str {
+    "$pid ($comm) S $parent 43240 43240 0 -1 4194304 140322 3279820 6 2965 $ticks 0 8067 1780 20 0 15 0 $started 75026042880 55688 18446744073709551615"
+}
+
+priv fn seen(mut out: Vec<Proc>, pid: u64, stat: str, statm: str, scope_path: str, command: str) {
+    if make_proc(pid, stat, statm, scope_path, std.bytes.of_str(command.replace("|", "\0"))) is .Some(p) { out.push(p.clone()) }
+}
+
+/// One look at five processes; `more` is the processor time used since the first look.
+priv fn reading(uptime: str, more: u64) -> Reading {
+    let procs: Vec<Proc> = []
+    seen(mut procs, 49004, stat_line(49004, "claude", 43240, 1523, 38488), "9932579 46672 34640 90279 0 1948306 0", APP_SCOPE, "/opt/claude|--resume|7d2f")
+    seen(mut procs, 1433758, stat_line(1433758, "claude", 1433757, 901 + more, 409532), "18316905 56181 38494 90279 0 1948306 0", CREW_SCOPE, "claude|--print")
+    seen(mut procs, 1582679, stat_line(1582679, "go", 814750, 40 + 3 * more, 472471), "410000 30000 4400 2000 0 9000 0", RUN_SCOPE, "go|test|./...")
+    seen(mut procs, 700100, stat_line(700100, "postgres", 700000, 12, 360332), "60000 9000 7976 2000 0 900 0", BOX_SCOPE, "postgres")
+    seen(mut procs, 2200, stat_line(2200, "zsh", 2100, 9, 1500), "2259 1593 1459 190 0 165 0", DESK_SCOPE, "-zsh")
+    let machine = parse_machine("cpu  6549596 120486 1528684 2324441 710290 144997 85349 0 0 0\ncpu0 1 1 1 1\ncpu1 1 1 1 1\nintr 1\n", "MemTotal:       65752512 kB\nMemAvailable:   33424176 kB\nSwapTotal:      32876028 kB\nSwapFree:       25036792 kB\n", uptime)
+    Reading {
+        procs, machine,
+        tasks: .Some(parse_tasks(TASKS) ?? []),
+        holds: .Some(parse_holds(HOLDS) ?? []),
+        boxes: .Some(parse_boxes(BOXES)),
+        now_ms: 1798659656349,
+    }
+}
+
+priv fn squeeze(text: str) -> Vec<str> {
+    [std.text.join(std.text.split_whitespace(line), " ") for line in std.text.lines(text) if !line.trim().is_empty()]
+}
+
+// The screen shows the processes grouped by what they belong to (first mate, each crewmate and
+// task, the heavy-run line, containers), with what each does, its processor and memory use and its age.
+test "every process shows in its group with its work, use and age" {
+    let snap = arrange(reading("4803.32 23244.43\n", 100), Before.of(reading("4801.32 23240.10\n", 0)))
+    let lines = squeeze(plain(snap, build_rows(snap, Set.new<str>(), .Processor)))
+    let expected: Vec<str> = [
+        "First mate and app",
+        "First mate AI agent - 47 MB 1h 13m",
+        "Crew, 2 tasks",
+        "PIC-7 Search limit Go tests 150% 100 MB 1m",
+        "PIC-3 Album view AI agent at work 50% 69 MB 11m",
+        "Heavy-run line, 1 running and 1 waiting",
+        "PIC-7 Search limit Go tests, asked for 2 processors and 4 GB 150% 100 MB 1m",
+        "PIC-7 Search limit Waits for 6 processors and 14 GB 7h 16m",
+        "Test and app containers, 1",
+        "pic7-pg Database for PIC-7 Search limit - 4 MB 20m",
+        "Not the fleet",
+        "Everything else on this computer 1 process - <1 MB 1h 19m",
+    ]
+    assert lines[1..lines.len()].to_vec() == expected
+}
+
+// The screen updates live. A new look replaces the numbers and leaves the chosen
+// line where the reader put it, even when the order changes.
+test "a new look changes the numbers and keeps the chosen line" {
+    let app = tui.TestApp.new<Msg>(120, 30)
+    let s = State.new()
+    let first = reading("4801.32 23240.10\n", 0)
+    s.take(arrange(first, Before.of(first)))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert !app.contains("150%")
+    s.move_by(true, 1)
+    let chosen = s.selected.clone()
+    assert chosen == "task 1a2b3c4d"
+    s.take(arrange(reading("4803.32 23244.43\n", 100), Before.of(first)))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.contains("150%")
+    assert app.contains("The grid is being built.")
+    assert s.selected == chosen
+}
+
+// The demo stands in for a whole fleet, so it fills every section and stays the same at the same look.
+test "the demo shows every part of the screen" {
+    let snap = arrange(demo_reading(3), Before.of(demo_reading(2)))
+    let text = plain(snap, build_rows(snap, Set.new<str>(), .Processor))
+    let sections = ["First mate and app", "Crew, 5 tasks", "Heavy-run line, 2 running and 1 waiting", "Test and app containers, 3", "Not the fleet"]
+    for s in sections { assert text.contains(s) }
+    assert text.contains("Database for PIC-18 Album sharing")
+    assert missing(snap).is_empty()
+    let again = arrange(demo_reading(3), Before.of(demo_reading(2)))
+    assert text == plain(again, build_rows(again, Set.new<str>(), .Processor))
+}
+
+/// Letters and digits no fixed wording holds, so finding five in a row on the screen is a leak.
+priv fn secret(mut t: std.Tape) -> str {
+    let out = ""
+    let letters = "QXZJKVWY0123456789"
+    let n = t.uint_span(8, 24)
+    for _i in 0..n { out.push_byte(letters.byte(t.pick(letters.len())) & 127) }
+    out
+}
+
+/// Where a program started, as the kernel's name for it and its first word.
+priv const PROGRAMS: [(str, str); 16] = [
+    ("node", "/usr/bin/node"), ("MainThread", "/usr/bin/node"), ("bash", "/bin/bash"), ("zsh", "zsh"),
+    ("curl", "curl"), ("psql", "psql"), ("python3", "python3"), ("go", "go"), ("docker", "docker"),
+    ("claude", "claude"), ("2.1.9", "/opt/claude/claude"), ("infinitary-keep", "/opt/infinitary-keeper"),
+    ("gh", "gh"), ("blood", "blood"), ("chrome_crashpad", "/opt/chrome_crashpad_handler"), ("vite", "vite"),
+]
+priv const WORDS: [str; 12] = ["run", "test", "--watch", "build", "-l", "-c", "lint", "dev", "install", "node_modules/.bin/vitest", "--", "infinitary-load-axi"]
+
+/// One command line around `hidden`: the kernel's name, then every word.
+struct Shape { program: u64, form: u64, before: Vec<u64>, after: Vec<u64>, broken: bool }
+
+priv fn shape(mut t: std.Tape) -> Shape {
+    let before = t.vec(5) { mut t => t.pick(12) }
+    let after = t.vec(5) { mut t => t.pick(12) }
+    Shape { program: t.pick(16), form: t.pick(12), before, after, broken: t.bool() }
+}
+
+priv fn command_line(s: Shape, hidden: str) -> (str, Vec<u8>) {
+    let comm = PROGRAMS[s.program].0.clone()
+    let first = PROGRAMS[s.program].1.clone()
+    let word = match s.form {
+        0 => hidden.clone(),
+        1 => "--token=$hidden",
+        2 => "export API_KEY=$hidden; curl -H 'Authorization: Bearer $hidden' https://example.com",
+        3 => "postgres://app:$hidden@localhost:5432/app",
+        4 => "API_KEY=$hidden",
+        5 => "/home/me/$hidden/.bin/vitest",
+        6 => "/tmp/$hidden.test",
+        7 => "vitest-$hidden",
+        8 => "-c$hidden",
+        _ => "-p$hidden",
+    }
+    // A program can write over its own first word; the kernel's name for it then follows.
+    if s.form == 9 { first = "postgres: app $hidden 127.0.0.1(5432) idle" }
+    if s.form == 10 { first = "worker[$hidden]" }
+    if s.form == 11 { first = "API_KEY=$hidden" }
+    if s.form == 9 || s.form == 10 { comm = first[0..15].clone() }
+    let words: Vec<str> = [first]
+    for i in s.before { words.push(WORDS[i].clone()) }
+    words.push(word)
+    for i in s.after { words.push(WORDS[i].clone()) }
+    let raw: Vec<u8> = []
+    for w in words {
+        for i in 0..w.len() { raw.push(w.byte(i)) }
+        if s.broken { raw.push(0xffu8) }
+        raw.push(0u8)
+    }
+    (comm, raw)
+}
+
+/// Everything the program can show of that one process: the live screen and the printed form.
+priv fn shown(s: Shape, hidden: str, scope_path: str) -> str {
+    let (comm, raw) = command_line(s, hidden)
+    let now = reading("4803.32 23244.43\n", 100)
+    if make_proc(1590000, stat_line(1590000, comm, 1582679, 500, 480000), "410000 30000 4400 2000 0 9000 0", scope_path, raw) is .Some(p) { now.procs.push(p.clone()) }
+    let state = State.new()
+    let snap = arrange(now, Before.of(reading("4801.32 23240.10\n", 0)))
+    for g in snap.groups { let _ = state.open.insert(g.key.clone()) }
+    let printed = plain(snap, build_rows(snap, state.open, .Processor))
+    state.take(move snap)
+    let app = tui.TestApp.new<Msg>(160, 60)
+    let _ = app.draw({ mut v => draw(mut state, mut v) })
+    "$printed\n${app.text()}"
+}
+
+priv fn holds_piece(text: str, hidden: str) -> bool {
+    for i in 0..hidden.len() - 4 {
+        if text.contains(hidden[i..i + 5]) { return true }
+    }
+    false
+}
+
+// The screen never shows a secret from a command line. In every case, nothing a process was
+// started with beyond the program's own name reaches the screen: no piece of the secret shows, and
+// another secret in its place gives the very same screen.
+test "no text from a command line reaches the screen" {
+    verify.property(verify.TrialOptions { seed: 20261230, trials: 300, name: "no secrets" }) { mut t =>
+        let s = shape(mut t)
+        let one = secret(mut t)
+        let two = secret(mut t)
+        let at = t.pick(4)
+        let scope_path = if at == 0 { CREW_SCOPE } else if at == 1 { APP_SCOPE } else if at == 2 { BOX_SCOPE } else { DESK_SCOPE }
+        let first = shown(s, one, scope_path)
+        first.contains("Crew, 2 tasks") && !holds_piece(first, one) && first == shown(s, two, scope_path)
+    }
+}

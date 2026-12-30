@@ -1,0 +1,127 @@
+/// An invented fleet for `--demo`. Nothing here is read from the computer: these functions ask for
+/// no file, clock or process, so a picture of the demo cannot show anyone's work.
+namespace fleet_top
+
+/// One made-up process. `cpu` is its usual share in percent of one processor.
+struct Actor { owner: str, pid: u64, parent: u64, command: str, cpu: u64, mib: u64, minutes: u64 }
+
+priv const DEMO_UPTIME: u64 = 40_000_000
+/// How much uptime passes between two looks, in ticks.
+priv const DEMO_STEP: u64 = 200
+priv const MIB: u64 = 1_048_576
+
+/// `owner` is `app`, `rest`, a task id, or the name of a container.
+priv const CAST: [(str, u64, u64, str, u64, u64, u64); 34] = [
+    ("app", 1200, 1, "infinitary", 6, 412, 384),
+    ("app", 1210, 1200, "infinitary-keeper", 0, 38, 384),
+    ("app", 1300, 1210, "claude --resume", 9, 356, 212),
+    ("app", 1310, 1300, "infinitary-task-axi", 1, 41, 3),
+    ("d4c0a512", 2100, 1210, "claude --print", 14, 388, 47),
+    ("d4c0a512", 2140, 2100, "zsh -c", 0, 6, 9),
+    ("d4c0a512", 2150, 2140, "infinitary-load-axi run", 0, 44, 9),
+    ("d4c0a512", 2160, 2150, "node vitest run", 212, 640, 8),
+    ("d4c0a512", 2161, 2160, "node vitest worker", 96, 318, 8),
+    ("d4c0a512", 2162, 2160, "node vitest worker", 88, 302, 8),
+    ("7be10f34", 2300, 1210, "claude --print", 11, 402, 96),
+    ("7be10f34", 2340, 2300, "zsh -c", 0, 6, 5),
+    ("7be10f34", 2350, 2340, "infinitary-load-axi run", 0, 43, 5),
+    ("7be10f34", 2360, 2350, "go test ./...", 38, 94, 5),
+    ("7be10f34", 2361, 2360, "compile -p search", 131, 286, 0),
+    ("7be10f34", 2362, 2360, "search.test", 74, 152, 0),
+    ("3f9e6c08", 2500, 1210, "codex exec", 18, 274, 31),
+    ("3f9e6c08", 2540, 2500, "git diff", 4, 22, 0),
+    ("a26d7be1", 2700, 1210, "claude --print", 7, 367, 128),
+    ("a26d7be1", 2740, 2700, "vite dev", 12, 226, 74),
+    ("a26d7be1", 2760, 2700, "chrome --headless", 23, 498, 74),
+    ("51c8e09d", 2900, 1210, "claude --print", 0, 341, 163),
+    ("51c8e09d", 2940, 2900, "infinitary-load-axi run", 0, 42, 4),
+    ("pic18-postgres", 3100, 1, "postgres", 17, 118, 46),
+    ("pic18-postgres", 3101, 3100, "postgres", 4, 24, 46),
+    ("tide7-redis", 3200, 1, "redis-server", 2, 16, 95),
+    ("mailbox", 3300, 1, "nginx", 0, 12, 1740),
+    ("rest", 900, 1, "systemd", 0, 14, 6660),
+    ("rest", 910, 1, "ghostty", 5, 184, 380),
+    ("rest", 920, 1, "firefox", 21, 1460, 377),
+    ("rest", 921, 920, "firefox", 8, 612, 377),
+    ("rest", 930, 910, "zsh", 0, 9, 380),
+    ("rest", 940, 930, "fleet-top", 1, 11, 2),
+    ("rest", 950, 1, "dockerd", 1, 92, 6660),
+]
+
+/// Steady-looking noise: the same process at the same look always moves the same way.
+priv fn wobble(pid: u64, turn: u64) -> u64 { 80 + (pid * 7919 + turn * 104_729 + pid * turn * 31) % 41 }
+
+priv fn demo_ticks(a: Actor, turn: u64) -> u64 {
+    let used: u64 = 0
+    for t in 0..turn { used += a.cpu * DEMO_STEP * wobble(a.pid, t) / 10_000 }
+    used
+}
+
+priv fn box_id(name: str) -> str {
+    let digits = "0123456789abcdef"
+    let id = ""
+    for i in 0..64 { id.push_byte(digits.byte((name.byte(i % name.len()).to_u64() + i * 5) % 16) & 127) }
+    id
+}
+
+priv fn demo_owner(owner: str) -> Owner {
+    if owner == "app" { return .App }
+    if owner == "rest" { return .Rest }
+    if is_task_id(owner) { return .Task { id: owner.clone() } }
+    .Container { id: box_id(owner) }
+}
+
+priv fn demo_task(id: str, key: str, short: str, title: str, crewmate: str, model: str, busy: bool, note: str) -> Task {
+    Task {
+        id: id.clone(), key: key.clone(), short: short.clone(), title: title.clone(),
+        crewmate: crewmate.clone(), model: model.clone(), busy, note: note.clone(),
+    }
+}
+
+priv fn demo_tasks() -> Vec<Task> {
+    [
+        demo_task("d4c0a512", "PIC-18", "Album sharing", "Let people share a photo album", "crewmate 4", "claude-opus-5-6", true, "The share link works. The full test suite is running."),
+        demo_task("7be10f34", "TIDE-7", "Harbour search", "Find a harbour by part of its name", "crewmate 9", "claude-opus-5-6", true, "Search now ignores accents. Checking that it stays fast."),
+        demo_task("3f9e6c08", "PIC-21", "Upload retry", "Try a failed photo upload again", "crewmate 11", "gpt-5-codex", true, "Reading the change once more before it goes out."),
+        demo_task("a26d7be1", "TIDE-9", "Dark mode", "Add a dark mode to the tide chart", "crewmate 2", "claude-sonnet-5-6", true, "Comparing the chart colours in both modes."),
+        demo_task("51c8e09d", "PIC-16", "Faster start", "Open the photo app in under a second", "crewmate 7", "claude-opus-5-6", false, "Waiting for room to measure the start time."),
+    ]
+}
+
+/// Look number `turn` at the invented computer.
+pub fn demo_reading(turn: u64) -> Reading {
+    let uptime = DEMO_UPTIME + turn * DEMO_STEP
+    let procs: Vec<Proc> = []
+    let busy: u64 = 0
+    for (owner, pid, parent, command, cpu, mib, minutes) in CAST {
+        let a = Actor { owner: owner.clone(), pid, parent, command: command.clone(), cpu, mib, minutes }
+        let argv = command.split(" ")
+        let Label { name, doing } = describe(argv[0], argv)
+        let ticks = demo_ticks(a, turn)
+        busy += ticks
+        procs.push(Proc {
+            pid, parent, name, doing, owner: demo_owner(owner), ticks,
+            started: DEMO_UPTIME - minutes * 60 * TICKS - pid % 60 * TICKS,
+            memory: mib * MIB + mib * MIB / 400 * (wobble(pid, turn) - 80),
+        })
+    }
+    let now_ms = uptime * 10
+    let since = DEMO_UPTIME * 10
+    let boxes = [Box { id: box_id(name), name: name.clone(), image: image.clone() }
+        for (name, image) in [("pic18-postgres", "postgres:17"), ("tide7-redis", "redis:8"), ("mailbox", "nginx:1.29")]]
+    Reading {
+        procs,
+        machine: Machine {
+            busy, total: turn * DEMO_STEP * 16, processors: 16,
+            memory_used: 21_400 * MIB, memory_total: 64_000 * MIB, swap_used: 0, uptime,
+        },
+        tasks: .Some(demo_tasks()),
+        holds: .Some([
+            Hold { id: "run1", task: "d4c0a512", running: true, pid: 2150, launched: 2160, processors: 6, memory: 6 * 1024 * MIB, since: since - 512_000 },
+            Hold { id: "run2", task: "7be10f34", running: true, pid: 2350, launched: 2360, processors: 4, memory: 4 * 1024 * MIB, since: since - 318_000 },
+            Hold { id: "run3", task: "51c8e09d", running: false, pid: 2940, launched: 0, processors: 8, memory: 12 * 1024 * MIB, since: since - 254_000 },
+        ]),
+        boxes: .Some(boxes),
+        now_ms,
+    }
+}

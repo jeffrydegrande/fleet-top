@@ -1,0 +1,296 @@
+/// Sorts processes into the groups on the screen and says what each group is doing.
+namespace fleet_top
+
+@derive(Copy, Eq)
+pub enum Kind { FirstMate, App, Crew, Run, Container, Rest }
+
+/// Processes of one group with the same name and the same work, shown as one line.
+pub struct Member {
+    name: str,
+    doing: Doing,
+    count: u64,
+    pid: u64,
+    cpu: u64,
+    memory: u64,
+    seconds: u64,
+}
+
+/// One line of the screen that can be opened. `cpu` is in tenths of a percent of one processor.
+pub struct Group {
+    kind: Kind,
+    key: str,
+    title: str,
+    doing: str,
+    about: str,
+    note: str,
+    live: bool,
+    count: u64,
+    cpu: u64,
+    memory: u64,
+    seconds: u64,
+    members: Vec<Member>,
+}
+
+pub struct Snap {
+    groups: Vec<Group>,
+    processors: u64,
+    busy: u64,
+    memory_used: u64,
+    memory_total: u64,
+    swap_used: u64,
+    tasks_known: bool,
+    line_known: bool,
+    boxes_known: bool,
+}
+
+/// Everything one look at the computer found, before it is sorted.
+pub struct Reading {
+    procs: Vec<Proc>,
+    machine: Machine,
+    tasks: Option<Vec<Task>>,
+    holds: Option<Vec<Hold>>,
+    boxes: Option<Vec<Box>>,
+    now_ms: u64,
+}
+
+/// Processor time each process had used at the last look, to work out its use since.
+pub struct Before { ticks: Map<u64, (u64, u64)>, machine: Machine }
+
+pub fn Before.of(r: Reading) -> Before {
+    let ticks = Map.new<u64, (u64, u64)>()
+    for p in r.procs { ticks.insert(p.pid, (p.started, p.ticks)) }
+    Before { ticks, machine: r.machine }
+}
+
+/// Processor use since the last look, in tenths of a percent of one processor.
+priv fn use_since(p: Proc, before: Before, now: Machine) -> u64 {
+    let passed = less(now.uptime, before.machine.uptime)
+    if passed == 0 { return 0 }
+    let used: u64 = 0
+    if before.ticks.get_view(p.pid) is .Some(seen) {
+        if seen.0 == p.started { used = less(p.ticks, seen.1) }
+    } else {
+        used = p.ticks
+    }
+    used * 1000 / passed
+}
+
+priv fn gather(procs: Vec<Proc>, picked: Vec<u64>, uses: Vec<u64>, uptime: u64) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for i in picked {
+        let p = procs[i]
+        let seconds = less(uptime, p.started) / TICKS
+        let at = out.len()
+        for j in 0..out.len() {
+            if out[j].doing == p.doing && out[j].name == p.name { at = j }
+        }
+        if at == out.len() {
+            out.push(Member { name: p.name.clone(), doing: p.doing, count: 0, pid: p.pid, cpu: 0, memory: 0, seconds: 0 })
+        }
+        out[at].count += 1
+        out[at].cpu += uses[i]
+        out[at].memory += p.memory
+        out[at].seconds = std.num.max(out[at].seconds, seconds)
+    }
+    out
+}
+
+/// The work that speaks for a group; of two that weigh the same, the one using more processor.
+priv fn heaviest(members: Vec<Member>) -> Doing {
+    let best = Doing.Other
+    let cpu: u64 = 0
+    for m in members {
+        let same = m.doing.weight() == best.weight()
+        if m.doing.weight() > best.weight() || same && m.cpu > cpu {
+            best = m.doing
+            cpu = m.cpu
+        }
+    }
+    best
+}
+
+priv fn new_group(kind: Kind, move key: str, move title: str, move members: Vec<Member>) -> Group {
+    let g = Group {
+        kind, key, title, doing: heaviest(members).text(), about: "", note: "", live: true,
+        count: 0, cpu: 0, memory: 0, seconds: 0, members: [],
+    }
+    for m in members {
+        g.count += m.count
+        g.cpu += m.cpu
+        g.memory += m.memory
+        g.seconds = std.num.max(g.seconds, m.seconds)
+    }
+    g.members = move members
+    g
+}
+
+priv fn task_title(id: str, tasks: Vec<Task>) -> str {
+    for t in tasks {
+        if t.id == id {
+            let words = if t.short.is_empty() { t.title.clone() } else { t.short.clone() }
+            return if t.key.is_empty() { words } else { "${t.key} $words" }
+        }
+    }
+    "Task $id"
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn describe_crew(mut g: Group, id: str, tasks: Vec<Task>) {
+    let top = heaviest(g.members)
+    for t in tasks {
+        if t.id != id { continue }
+        g.about = "${t.title} (${t.crewmate}, ${t.model}, ${plural(g.count, "process", "processes")})"
+        g.note = t.note.clone()
+        if top.weight() <= Doing.Agent.weight() {
+            g.doing = if t.busy { "AI agent at work" } else { "AI agent between turns" }
+        }
+        return
+    }
+    g.about = "Task $id (${plural(g.count, "process", "processes")})"
+}
+
+/// Finds the task a container was started for from its name: a task id, a task key without its
+/// dash, the first four letters of a running task's id, or the number of a running process.
+pub fn container_task(name: str, tasks: Vec<Task>, task_of_pid: Map<u64, str>) -> str {
+    for word in std.text.ascii_lower_str(name).split("-") {
+        for t in tasks {
+            let key = std.text.ascii_lower_str(t.key.replace("-", ""))
+            if word == t.id || (!key.is_empty() && word == key) { return t.id.clone() }
+        }
+        let pid = std.num.parse_u64(word) ?? 0
+        if task_of_pid.get_view(pid) is .Some(id) { return id.to_owned() }
+        for t in tasks {
+            if word.len() == 4 && t.id.starts_with(word) { return t.id.clone() }
+        }
+    }
+    ""
+}
+
+priv fn size_words(bytes: u64) -> str {
+    let gib: u64 = 1_073_741_824
+    "${(bytes + gib / 2) / gib} GB"
+}
+
+/// Sorts one reading into groups. Every process lands in exactly one of them; a heavy run also
+/// shows the processes it started, which belong to its task.
+pub fn arrange(r: Reading, before: Before) -> Snap {
+    let none_tasks: Vec<Task> = []
+    let tasks = r.tasks.clone() ?? none_tasks
+    let none_holds: Vec<Hold> = []
+    let holds = r.holds.clone() ?? none_holds
+    let none_boxes: Vec<Box> = []
+    let boxes = r.boxes.clone() ?? none_boxes
+    let uptime = r.machine.uptime
+
+    let at_pid = Map.new<u64, u64>()
+    for i in 0..r.procs.len() { at_pid.insert(r.procs[i].pid, i) }
+    let run_of_pid = Map.new<u64, u64>()
+    for i in 0..holds.len() {
+        if holds[i].pid > 0 { run_of_pid.insert(holds[i].pid, i) }
+        if holds[i].launched > 0 { run_of_pid.insert(holds[i].launched, i) }
+    }
+
+    let uses: Vec<u64> = []
+    let picked = std.OrderedMap.new<str, Vec<u64>>()
+    let in_run: Vec<Vec<u64>> = []
+    for _h in holds { in_run.push([]) }
+    let task_of_pid = Map.new<u64, str>()
+    for i in 0..r.procs.len() {
+        let p = r.procs[i]
+        uses.push(use_since(p, before, r.machine))
+        // One walk up the parents finds the first mate's agent and any heavy run above.
+        let mate = false
+        let run = holds.len()
+        let up = i
+        for _step in 0..64 {
+            let q = r.procs[up]
+            if q.owner == Owner.App && q.doing == Doing.Agent { mate = true }
+            if run == holds.len() { run = run_of_pid.get(q.pid) ?? run }
+            let next = at_pid.get(q.parent) ?? up
+            if next == up { break }
+            up = next
+        }
+        if run < holds.len() { in_run[run].push(i) }
+        let key = match p.owner {
+            .Task { id } => "task $id",
+            .Container { id } => "container $id",
+            .App => if mate { "first mate" } else { "app" },
+            .Rest => "rest",
+        }
+        if p.owner is .Task { id } { task_of_pid.insert(p.pid, id.clone()) }
+        let list = picked.get_cloned(key) ?? []
+        list.push(i)
+        picked.insert(key, move list)
+    }
+
+    let groups: Vec<Group> = []
+    picked.for_each { key, list =>
+        let members = gather(r.procs, list, uses, uptime)
+        if key == "first mate" {
+            let g = new_group(.FirstMate, "first mate", "First mate", move members)
+            g.about = "First mate (${plural(g.count, "process", "processes")})"
+            groups.push(move g)
+        } else if key == "app" {
+            let g = new_group(.App, "app", "Infinitary app", move members)
+            g.doing = "Windows, helpers and phone access"
+            g.about = "Infinitary app (${plural(g.count, "process", "processes")})"
+            groups.push(move g)
+        } else if key == "rest" {
+            let g = new_group(.Rest, "rest", "Everything else on this computer", move members)
+            g.doing = plural(g.count, "process", "processes")
+            groups.push(move g)
+        } else if key.starts_with("task ") {
+            let id = key[5..key.len()].clone()
+            let g = new_group(.Crew, key.clone(), task_title(id, tasks), move members)
+            describe_crew(mut g, id, tasks)
+            let started = false
+            for h in holds { if h.running && h.task == id { started = true } }
+            if started && g.doing == Doing.LineWait.text() { g.doing = "Heavy run in progress" }
+            groups.push(move g)
+        } else {
+            let id = key[10..key.len()].clone()
+            let title = "Container ${id[0..12]}"
+            let image = ""
+            for b in boxes {
+                if b.id == id {
+                    title = b.name.clone()
+                    image = b.image.clone()
+                }
+            }
+            let g = new_group(.Container, key.clone(), move title, move members)
+            let owner = container_task(g.title, tasks, task_of_pid)
+            if !owner.is_empty() { g.doing = "${g.doing} for ${task_title(owner, tasks)}" }
+            g.about = if image.is_empty() { g.title.clone() } else { "${g.title} (image $image)" }
+            groups.push(move g)
+        }
+    }
+
+    for i in 0..holds.len() {
+        let h = holds[i]
+        let members = gather(r.procs, in_run[i], uses, uptime)
+        let g = new_group(.Run, "run ${h.id}", task_title(h.task, tasks), move members)
+        let asked = "${plural(h.processors, "processor", "processors")} and ${size_words(h.memory)}"
+        g.live = h.running
+        // Its work can sit in a container, which leaves only the line's own helpers here.
+        if g.doing == Doing.LineWait.text() { g.doing = "In progress" }
+        g.doing = if h.running { "${g.doing}, asked for $asked" } else { "Waits for $asked" }
+        g.about = if h.running { "Heavy run of ${g.title}" } else { "Waiting heavy run of ${g.title}" }
+        g.seconds = less(r.now_ms, h.since) / 1000
+        groups.push(move g)
+    }
+
+    let busy = less(r.machine.busy, before.machine.busy)
+    let total = less(r.machine.total, before.machine.total)
+    Snap {
+        groups,
+        processors: r.machine.processors,
+        busy: if total == 0 { 0 } else { busy * 100 / total },
+        memory_used: r.machine.memory_used,
+        memory_total: r.machine.memory_total,
+        swap_used: r.machine.swap_used,
+        tasks_known: r.tasks.is_some(),
+        line_known: r.holds.is_some(),
+        boxes_known: r.boxes.is_some(),
+    }
+}

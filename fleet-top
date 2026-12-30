@@ -1,0 +1,15 @@
+#!/bin/sh
+# Starts the live screen. Builds the program first when it is missing or older than its source.
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+program="$here/build/fleet-top"
+if [ ! -x "$program" ] || [ -n "$(find "$here/src" "$here/package.blood" -newer "$program" -print -quit)" ]; then
+    blood=$(command -v blood || echo "$HOME/.blood/bin/blood")
+    mkdir -p "$here/build"
+    # The source is written for this version of Blood; a newer one fetches it, after asking.
+    BLOOD_TOOLCHAIN=${BLOOD_TOOLCHAIN:-0.0.19}
+    export BLOOD_TOOLCHAIN
+    echo "Building fleet-top, which takes a few seconds." >&2
+    (cd "$here" && { [ -d .blood/pkgs ] || "$blood" pkg fetch >&2; } && "$blood" build fleet_top.main --release -o "$program" >&2)
+fi
+exec "$program" "$@"

@@ -1,0 +1,270 @@
+/// Says what a process is and does without repeating its command line.
+///
+/// A command line can hold a password or a token, so none of its text may reach the screen. This
+/// file is the only one that looks at command lines. All that leaves it is a `Label`: the program's
+/// own name, and a `Doing`, which is one of a fixed list and has no room for text.
+namespace fleet_top
+
+/// What a process does. Every wording shown is written in `Doing.text`.
+@derive(Copy, Eq)
+pub enum Doing {
+    Other,
+    Plumbing,
+    Service,
+    Desktop,
+    ThisScreen,
+    ShellOpen,
+    ShellCommand,
+    Script,
+    Sleeping,
+    FleetTool,
+    Browser,
+    JsProgram,
+    PythonProgram,
+    Database,
+    Cache,
+    Queue,
+    WebServer,
+    WebRequest,
+    Container,
+    Files,
+    Agent,
+    LineWait,
+    ChecksWait,
+    GitHub,
+    Git,
+    Search,
+    Packages,
+    DevServer,
+    Format,
+    Lint,
+    Types,
+    Build,
+    GoCompile,
+    BloodBuild,
+    Video,
+    GoProgram,
+    BrowserTests,
+    JsTests,
+    PythonTests,
+    BloodTests,
+    GoTests,
+}
+
+pub fn Doing.text(d: Doing) -> str {
+    match d {
+        .Other => "Running",
+        .Plumbing => "Keeps another program running",
+        .Service => "Background service",
+        .Desktop => "App window or its helper",
+        .ThisScreen => "Draws this screen",
+        .ShellOpen => "Open shell",
+        .ShellCommand => "Runs a shell command",
+        .Script => "Runs a script",
+        .Sleeping => "Waits on a timer",
+        .FleetTool => "Talks to the app",
+        .Browser => "Web browser",
+        .JsProgram => "Runs a JavaScript program",
+        .PythonProgram => "Runs a Python program",
+        .Database => "Database",
+        .Cache => "Cache",
+        .Queue => "Message queue",
+        .WebServer => "Web server",
+        .WebRequest => "Web request",
+        .Container => "Runs containers",
+        .Files => "Reads or edits files",
+        .Agent => "AI agent",
+        .LineWait => "In the heavy-run line",
+        .ChecksWait => "Waits for pull request checks",
+        .GitHub => "Talks to GitHub",
+        .Git => "Works with Git",
+        .Search => "Searches files",
+        .Packages => "Installs packages",
+        .DevServer => "Development server",
+        .Format => "Formats code",
+        .Lint => "Lints code",
+        .Types => "Checks types",
+        .Build => "Builds",
+        .GoCompile => "Builds Go code",
+        .BloodBuild => "Builds Blood code",
+        .Video => "Works on video or images",
+        .GoProgram => "Runs a Go program",
+        .BrowserTests => "Browser tests",
+        .JsTests => "JavaScript tests",
+        .PythonTests => "Python tests",
+        .BloodTests => "Blood tests",
+        .GoTests => "Go tests",
+    }
+}
+
+/// How much a process says about the whole group; the highest one speaks for it.
+pub fn Doing.weight(d: Doing) -> u64 {
+    match d {
+        .Other | .Plumbing | .Service | .Desktop | .ThisScreen | .ShellOpen => 0,
+        .ShellCommand | .Script | .Sleeping | .FleetTool => 1,
+        .Agent => 2,
+        .Browser | .JsProgram | .PythonProgram | .WebRequest | .Container | .Files => 3,
+        .Database | .Cache | .Queue | .WebServer | .LineWait => 4,
+        .ChecksWait => 5,
+        .GitHub | .Git | .Search | .Packages | .DevServer => 6,
+        .Format | .Lint | .Types | .Build | .GoCompile | .BloodBuild | .Video | .GoProgram => 7,
+        .BrowserTests | .JsTests | .PythonTests | .BloodTests | .GoTests => 8,
+    }
+}
+
+pub struct Label { name: str, doing: Doing }
+
+const MAX_NAME: u64 = 32
+
+/// The first plain word of a program's name: no folder, no arguments, only letters, digits and
+/// `._+-`. It stops at the first other character, since a program can write anything after its name.
+pub fn plain_name(raw: str) -> str {
+    let from: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '/' { from = i + 1 }
+        if b <= ' ' || b == ':' || b == '=' || b == '@' || b == ',' { break }
+    }
+    let out = ""
+    for i in from..raw.len() {
+        let b = raw.byte(i)
+        let fine = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '+' || b == '-'
+        if !fine && !out.is_empty() || out.len() == MAX_NAME { break }
+        if fine && !(out.is_empty() && b == '-') { out.push_byte(b & 127) }
+    }
+    out
+}
+
+/// The kernel keeps 15 letters of a name. A cut, versioned or thread name gives way to the path the
+/// program was started by, which is the first word and never an argument.
+priv fn program_name(comm: str, argv: Vec<str>) -> str {
+    let short = plain_name(comm)
+    if argv.is_empty() { return if short.is_empty() { "unnamed" } else { short } }
+    let first = plain_name(argv[0])
+    let vague = short.is_empty() || short == "MainThread" || short == "exe" || short == "_"
+        || std.text.is_ascii_digit(short.byte(0))
+    let cut = short.len() == 15 && first.starts_with(short)
+    if (vague || cut) && !first.is_empty() { return first }
+    if short.is_empty() { "unnamed" } else { short }
+}
+
+priv fn is_one(word: str, list: str) -> bool {
+    if word.is_empty() || word.contains(" ") { return false }
+    " $list ".contains(" $word ")
+}
+
+priv fn has_arg(argv: Vec<str>, list: str) -> bool {
+    let last = std.num.min(argv.len(), 9)
+    for i in 1..last {
+        if is_one(argv[i], list) { return true }
+    }
+    false
+}
+
+/// Known tools by program name; `.Other` when the name says nothing.
+priv fn by_name(name: str) -> Doing {
+    if is_one(name, "claude codex grok gemini opencode agy cursor-agent aider") { return .Agent }
+    if is_one(name, "infinitary-keeper infinitary-keep tini docker-init dumb-init catatonit timeout env xargs setsid nohup nice sudo tee cat") { return .Plumbing }
+    if name.starts_with("infinitary-load") { return .LineWait }
+    if name.starts_with("infinitary-") && name.ends_with("-axi") || name == "infinitary-axi" { return .FleetTool }
+    if is_one(name, "infinitary infinitary.AppImage claude-desktop grok-bot spotify chrome_crashpad_handler chrome_crashpad ghostty noctalia") { return .Desktop }
+    if is_one(name, "chrome chromium zen-bin firefox headless_shell chrome-headless-shell") { return .Browser }
+    if is_one(name, "vitest jest mocha") { return .JsTests }
+    if is_one(name, "playwright cypress") { return .BrowserTests }
+    if name == "pytest" { return .PythonTests }
+    if name == "fleet-top" { return .ThisScreen }
+    if name.ends_with(".test") { return .GoTests }
+    if is_one(name, "compile link asm cgo golangci-lint staticcheck govulncheck") {
+        return if is_one(name, "golangci-lint staticcheck govulncheck") { .Lint } else { .GoCompile }
+    }
+    if is_one(name, "oxfmt prettier gofmt goimports gofumpt biome dprint") { return .Format }
+    if is_one(name, "eslint oxlint tsgolint ruff shellcheck actionlint stylelint") { return .Lint }
+    if is_one(name, "tsc tsgo mypy pyright vue-tsc") { return .Types }
+    if is_one(name, "esbuild webpack rollup vite next turbo make cmake ninja cc clang clang++ gcc g++ ld ld.lld lld rustc cargo") { return .Build }
+    if is_one(name, "ffmpeg ffprobe magick convert blender") { return .Video }
+    if is_one(name, "postgres psql mysqld mariadbd sqlite3 pg_dump pg_isready") { return .Database }
+    if is_one(name, "redis-server valkey-server memcached") { return .Cache }
+    if is_one(name, "rabbitmq-server beam.smp epmd erl_child_setup inet_gethost nats-server") { return .Queue }
+    if is_one(name, "nginx caddy httpd docker-proxy") { return .WebServer }
+    if is_one(name, "curl wget") { return .WebRequest }
+    if is_one(name, "docker dockerd containerd containerd-shim-runc-v2 containerd-shim runc docker-compose") { return .Container }
+    if is_one(name, "rg grep find fd ugrep ag") { return .Search }
+    if is_one(name, "git git-remote-https git-lfs jj") { return .Git }
+    if is_one(name, "sleep") { return .Sleeping }
+    if is_one(name, "sed awk head tail sort uniq wc cut diff jq cp mv rm tar gzip rsync less") { return .Files }
+    if is_one(name, "systemd systemd-journald systemd-udevd systemd-logind dbus-broker dbus-daemon NetworkManager dhcpcd sshd sshd-session avahi-daemon bluetoothd ssh-agent") { return .Service }
+    .Other
+}
+
+/// Looks for a known tool among an interpreter's first arguments, such as `node .bin/vitest run`.
+priv fn tool_run_by(argv: Vec<str>) -> Doing {
+    let best = Doing.Other
+    let last = std.num.min(argv.len(), 9)
+    for i in 1..last {
+        let found = by_name(plain_name(argv[i]))
+        if found.weight() >= 6 && found.weight() > best.weight() { best = found }
+    }
+    best
+}
+
+priv fn script_language(argv: Vec<str>, plain: Doing) -> Doing {
+    let found = tool_run_by(argv)
+    if found != Doing.Other { return found }
+    let js = plain == Doing.JsProgram
+    if has_arg(argv, "test") { return if js { .JsTests } else { .PythonTests } }
+    if js && has_arg(argv, "install ci add") { return .Packages }
+    if js && has_arg(argv, "build") { return .Build }
+    if js && has_arg(argv, "dev start") { return .DevServer }
+    if js && has_arg(argv, "typecheck") { return .Types }
+    if js && has_arg(argv, "lint") { return .Lint }
+    plain
+}
+
+/// The label for a process, from the kernel's name for it and its command line.
+pub fn describe(comm: str, argv: Vec<str>) -> Label {
+    let name = program_name(comm, argv)
+    let doing = by_name(name)
+    if is_one(name, "sh bash zsh dash fish ash") {
+        doing = if argv.len() < 2 || argv[1] == "-l" || argv[1] == "-i" {
+            .ShellOpen
+        } else if argv[1].starts_with("-") && argv[1].ends_with("c") {
+            .ShellCommand
+        } else {
+            let script = plain_name(argv[1])
+            let known = by_name(script)
+            if known == Doing.LineWait || known == Doing.FleetTool { known } else { .Script }
+        }
+    } else if name == "go" {
+        doing = if has_arg(argv, "test") { .GoTests }
+            else if has_arg(argv, "build install vet generate list tool") { .GoCompile }
+            else if has_arg(argv, "mod get") { .Packages }
+            else { .GoProgram }
+    } else if name == "blood" {
+        doing = if has_arg(argv, "test") { .BloodTests } else { .BloodBuild }
+    } else if name == "gh" {
+        doing = if has_arg(argv, "--watch watch") { .ChecksWait } else { .GitHub }
+    } else if is_one(name, "node bun bunx npm npx pnpm yarn deno tsx") {
+        doing = script_language(argv, .JsProgram)
+    } else if name.starts_with("python") || is_one(name, "uv uvx pip") {
+        doing = script_language(argv, .PythonProgram)
+    } else if is_one(name, "turbo vite next") {
+        doing = if has_arg(argv, "test") { .JsTests }
+            else if has_arg(argv, "dev") { .DevServer }
+            else if has_arg(argv, "typecheck") { .Types }
+            else if has_arg(argv, "lint") { .Lint }
+            else { .Build }
+    }
+    Label { name, doing }
+}
+
+/// Cuts a `/proc/PID/cmdline` into its words. Bytes that are not text are replaced.
+pub fn split_command(raw: [u8]) -> Vec<str> {
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < raw.len() && words.len() < 12 {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 0u8)
+        words.push(std.text.from_utf8_lossy(raw[at..end]))
+        at = end + 1
+    }
+    words
+}

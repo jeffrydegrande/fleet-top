@@ -1,0 +1,125 @@
+/// `fleet-top`: a live, read-only view of what the fleet runs on this computer.
+namespace fleet_top
+
+const HELP: str = "fleet-top shows what the fleet runs on this computer, and changes nothing.\n\n  fleet-top                live screen, q to leave\n  fleet-top --once         print one look and stop\n  fleet-top --once --all   the same, with the processes of every group\n  fleet-top --demo         an invented fleet, to try the screen; works with --once too\n"
+
+const LOOK_EVERY_NS: u64 = 2_000_000_000
+/// Task and container names change slowly, so they are read on every third look.
+const NAMES_EVERY: u64 = 3
+
+pub enum Msg { Look { snap: Snap } }
+
+struct Names { tasks: Option<Vec<Task>>, boxes: Option<Vec<Box>> }
+
+priv fn look(home: str, mut names: Names, ask_names: bool) -> Reading needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let holds = read_holds(home)
+    let machine = read_machine()
+    let procs = read_procs()
+    if ask_names {
+        let ids = Set.new<str>()
+        for p in procs {
+            if p.owner is .Task { id } { let _ = ids.insert(id.clone()) }
+        }
+        if holds is .Some(list) {
+            for h in list { let _ = ids.insert(h.task.clone()) }
+        }
+        names.tasks = read_tasks(home, ids.items_view().to_vec())
+        names.boxes = read_boxes()
+    }
+    let now = std.sys.Clock.wall()
+    Reading {
+        procs, machine, holds,
+        tasks: names.tasks.clone(),
+        boxes: names.boxes.clone(),
+        now_ms: (now.ns / 1_000_000).to_u64(),
+    }
+}
+
+priv fn two_looks(home: str) -> Snap needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let names = Names { tasks: .None, boxes: .None }
+    let before = Before.of(look(home, mut names, true))
+    std.sys.Clock.sleep(std.time.millis(1000))
+    arrange(look(home, mut names, false), before)
+}
+
+priv fn once(home: str, all: bool, demo: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let snap = if demo { arrange(demo_reading(1), Before.of(demo_reading(0))) } else { two_looks(home) }
+    let open = Set.new<str>()
+    if all {
+        for g in snap.groups { let _ = open.insert(g.key.clone()) }
+    }
+    plain(snap, build_rows(snap, open, .Processor))
+}
+
+/// Looks again and again on its own thread, so a slow answer never holds up a key press.
+priv fn keep_looking(home: str, demo: bool, ch: std.sync.Channel<Msg>, waker: terminal.Waker, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    let names = Names { tasks: .None, boxes: .None }
+    let before = Before.of(if demo { demo_reading(0) } else { look(home, mut names, false) })
+    let turn: u64 = 0
+    let wait: u64 = 300_000_000
+    while !stop.wait_timeout(wait) {
+        let reading = if demo { demo_reading(turn + 1) } else { look(home, mut names, turn % NAMES_EVERY == 0) }
+        let next = Before.of(reading)
+        let snap = arrange(reading, before)
+        before = move next
+        if ch.send(Msg.Look { snap }).is_err() { return }
+        let _ = waker.wake()
+        turn += 1
+        wait = LOOK_EVERY_NS
+    }
+}
+
+priv fn live(home: str, demo: bool) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.Tasks } {
+    let caps = terminal.caps_from_env()
+    let config = tui.RunConfig { title: "fleet-top", mouse: false }
+    let rt = tui.Runtime.new<Msg>(120, 40, .Dark, caps, config)
+    // Light or dark, as the terminal answers.
+    rt.set_ground_follow(true)
+    let state = State.new()
+    let wch = terminal.WakeChannel.open()
+    let ch = std.sync.Channel.new<Msg>(4)
+    let stop = std.sync.WaitFlag.new()
+    let waker = wch.waker()
+    let status: i32 = 0
+    scope {
+        let worker = fork { keep_looking(home, demo, ch, waker, stop) }
+        status = tui.run(mut rt, mut state, config, wch, ch,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg =>
+                let Msg.Look { snap } = move msg
+                s.take(move snap)
+                tui.Action.Redraw
+            },
+            { mut s, ev, _bytes => s.key(ev) })
+        stop.notify_all()
+        ch.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.WaitFlag.close(move stop)
+    std.sync.Channel.release(move ch)
+    terminal.WakeChannel.close(move wch)
+    if status == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    let home = ""
+    let once_only = false
+    let all = false
+    let demo = false
+    let known = true
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        home = std.sys.Env.var("HOME") ?? ""
+        for a in std.os.args() {
+            if a == "--once" { once_only = true } else if a == "--all" { all = true } else if a == "--demo" { demo = true } else { known = false }
+        }
+        if !known || (all && !once_only) {
+            std.sys.Stdio.write_out(HELP) ?? ()
+            return if std.os.args().contains("--help") { 0 } else { 2 }
+        }
+        if once_only {
+            std.sys.Stdio.write_out(once(home, all, demo)) ?? ()
+            return 0
+        }
+        live(home, demo)
+    }
+}

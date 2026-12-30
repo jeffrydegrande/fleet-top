@@ -1,0 +1,159 @@
+/// Reads what the app already wrote down: tasks, the heavy-run line and container names. Every read
+/// here is read-only, and a source that does not answer leaves its part of the screen unnamed.
+namespace fleet_top
+
+pub struct Task {
+    id: str,
+    key: str,
+    short: str,
+    title: str,
+    crewmate: str,
+    model: str,
+    busy: bool,
+    note: str,
+}
+
+/// One declared heavy run in this computer's line. Times are wall clock milliseconds.
+pub struct Hold {
+    id: str,
+    task: str,
+    running: bool,
+    pid: u64,
+    launched: u64,
+    processors: u64,
+    memory: u64,
+    since: u64,
+}
+
+pub struct Box { id: str, name: str, image: str }
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+priv fn count_of(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        let f = x.as_f64() ?? 0.0
+        return if f > 0.0 { f.to_u64() } else { 0 }
+    }
+    0
+}
+
+priv fn inner_count(v: std.json.Value, key: str, inner: str) -> u64 {
+    if v.get_view(key) is .Some(x) { return count_of(x, inner) }
+    0
+}
+
+/// `anthropic-claude/claude-opus-5-6` reads as `claude-opus-5-6`.
+priv fn after_slash(s: str) -> str {
+    let at = s.rfind("/") ?? s.len()
+    if at == s.len() { s.clone() } else { s[at + 1..s.len()].clone() }
+}
+
+pub fn parse_tasks(json: str) -> Vec<Task> fails { std.json.Bad } {
+    let out: Vec<Task> = []
+    if json.trim().is_empty() { return out }
+    let list = std.json.Value.parse(json)?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(t) {
+            out.push(Task {
+                id: text_of(t, "id"),
+                key: text_of(t, "key"),
+                short: text_of(t, "short_title"),
+                title: text_of(t, "title"),
+                crewmate: text_of(t, "assignee"),
+                model: after_slash(text_of(t, "model")),
+                busy: text_of(t, "activity") == "running",
+                note: text_of(t, "note"),
+            })
+        }
+    }
+    out
+}
+
+pub fn parse_holds(json: str) -> Vec<Hold> fails { std.json.Bad } {
+    let out: Vec<Hold> = []
+    let list = std.json.Value.parse(json)?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(h) {
+            let running = text_of(h, "state") == "running"
+            let admitted = count_of(h, "admitted")
+            out.push(Hold {
+                id: text_of(h, "id"),
+                task: text_of(h, "taskId"),
+                running,
+                pid: count_of(h, "pid"),
+                launched: inner_count(h, "launch", "pid"),
+                processors: inner_count(h, "demand", "cpu"),
+                memory: inner_count(h, "demand", "memoryBytes"),
+                since: if running && admitted > 0 { admitted } else { count_of(h, "joined") },
+            })
+        }
+    }
+    out
+}
+
+pub fn parse_boxes(table: str) -> Vec<Box> {
+    let out: Vec<Box> = []
+    for line in std.text.lines(table) {
+        let cells = line.split("\t")
+        if cells.len() == 3 && cells[0].len() == 64 {
+            out.push(Box { id: cells[0].clone(), name: cells[1].clone(), image: after_slash(cells[2]) })
+        }
+    }
+    out
+}
+
+/// Whether `id` is a task id, which is the only outside text ever put into a query.
+pub fn is_task_id(id: str) -> bool {
+    if id.len() != 8 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+pub fn task_query(ids: Vec<str>) -> str {
+    let quoted = ["'${id}'" for id in ids if is_task_id(id)]
+    let list = std.text.join(quoted, ",")
+    "select id, key, short_title, title, assignee, model, activity, (select substr(e.text, 1, 400) from task_events e where e.task_id = tasks.id and e.kind = 'progress' order by e.at desc, e.id desc limit 1) as note from tasks where status = 'active' or id in ($list)"
+}
+
+priv fn ask(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let got = std.sys.run_bytes(cmd, 8_000_000) catch { std.sys.IoError { .. } => return .None }
+    if got.timed_out || got.truncated || got.status != std.sys.Exit.Code(0) { return .None }
+    .Some(std.text.from_utf8_lossy(got.stdout))
+}
+
+/// SQLite makes two helper files beside a record nobody has open, even to read it. They are there
+/// while the app runs; without them this leaves the record alone.
+pub fn read_tasks(home: str, ids: Vec<str>) -> Option<Vec<Task>> needs { std.sys.Fs, std.sys.Process } {
+    let record = "$home/.config/infinitary/firstmate.db"
+    let open = (std.sys.Fs.exists("$record-wal") ?? false) && (std.sys.Fs.exists("$record-shm") ?? false)
+    if !open { return .None }
+    let out = ask("sqlite3", [
+        "-init", "/dev/null", "-batch", "-readonly", "-json", "-cmd", ".timeout 1000",
+        record.clone(), task_query(ids),
+    ])
+    let .Some(text) = out else { return .None }
+    let tasks = parse_tasks(text) catch { std.json.Bad { .. } => return .None }
+    .Some(tasks)
+}
+
+pub fn read_boxes() -> Option<Vec<Box>> needs { std.sys.Process } {
+    let out = ask("docker", ["ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"])
+    let .Some(text) = out else { return .None }
+    .Some(parse_boxes(text))
+}
+
+pub fn read_holds(home: str) -> Option<Vec<Hold>> needs { std.sys.Fs } {
+    let text = read_file("$home/.config/infinitary/load/holds.json")
+    let holds = parse_holds(text) catch { std.json.Bad { .. } => return .None }
+    .Some(holds)
+}

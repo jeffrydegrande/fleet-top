@@ -1,0 +1,351 @@
+/// Turns the sorted groups into lines, and draws them.
+namespace fleet_top
+
+@derive(Copy, Eq)
+pub enum Sort { Processor, Memory, Time }
+
+@derive(Copy, Eq)
+pub enum RowKind { Gap, Section, Group, Member }
+
+pub struct Row {
+    kind: RowKind,
+    key: str,
+    group: u64,
+    name: str,
+    doing: str,
+    cpu: str,
+    memory: str,
+    time: str,
+    open: bool,
+    live: bool,
+}
+
+pub struct State {
+    snap: Option<Snap>,
+    rows: Vec<Row>,
+    open: Set<str>,
+    selected: str,
+    first: u64,
+    sort: Sort,
+    paused: bool,
+    height: u64,
+}
+
+pub fn State.new() -> State {
+    State { snap: .None, rows: [], open: Set.new<str>(), selected: "", first: 0, sort: .Processor, paused: false, height: 20 }
+}
+
+pub fn cpu_text(tenths: u64) -> str {
+    if tenths == 0 { return "-" }
+    if tenths < 10 { return "<1%" }
+    "${(tenths + 5) / 10}%"
+}
+
+pub fn memory_text(bytes: u64) -> str {
+    let mib = bytes / 1_048_576
+    if mib == 0 { return "<1 MB" }
+    if mib < 1000 { return "$mib MB" }
+    let tenths = (bytes * 10 + 536_870_912) / 1_073_741_824
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+pub fn time_text(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "${minutes}m" }
+    let hours = minutes / 60
+    if hours < 24 { return "${hours}h ${minutes % 60}m" }
+    "${hours / 24}d ${hours % 24}h"
+}
+
+/// Processor use is compared in steps of a tenth of a processor, so near-idle lines keep still.
+priv fn sort_value(sort: Sort, cpu: u64, memory: u64, seconds: u64) -> u64 {
+    match sort {
+        .Processor => cpu / 100,
+        .Memory => memory / 16_777_216,
+        .Time => seconds,
+    }
+}
+
+priv fn section_title(kind: Kind, snap: Snap) -> str {
+    let n: u64 = 0
+    let live: u64 = 0
+    for g in snap.groups {
+        if g.kind == kind {
+            n += 1
+            if g.live { live += 1 }
+        }
+    }
+    match kind {
+        .FirstMate | .App => "First mate and app",
+        .Crew => "Crew, ${plural(n, "task", "tasks")}",
+        .Run => "Heavy-run line, $live running and ${n - live} waiting",
+        .Container => "Test and app containers, $n",
+        .Rest => "Not the fleet",
+    }
+}
+
+priv fn order_of(snap: Snap, kind: Kind, sort: Sort) -> Vec<u64> {
+    let picked = [i for i in 0..snap.groups.len() if snap.groups[i].kind == kind]
+    picked.sort_by { (a: u64, b: u64) -> Ordering =>
+        let x = snap.groups[a]
+        let y = snap.groups[b]
+        if x.live != y.live { return if x.live { .Less } else { .Greater } }
+        if kind == Kind.Run { return y.seconds.cmp(x.seconds) }
+        let by = sort_value(sort, y.cpu, y.memory, y.seconds).cmp(sort_value(sort, x.cpu, x.memory, x.seconds))
+        if by == Ordering.Equal { std.text.cmp(x.title, y.title) } else { by }
+    }
+    picked
+}
+
+priv fn push_group(mut rows: Vec<Row>, snap: Snap, at: u64, sort: Sort, open: bool) {
+    let g = snap.groups[at]
+    let empty = g.members.is_empty()
+    rows.push(Row {
+        kind: .Group, key: g.key.clone(), group: at, name: g.title.clone(), doing: g.doing.clone(),
+        cpu: if empty { "" } else { cpu_text(g.cpu) },
+        memory: if empty { "" } else { memory_text(g.memory) },
+        time: time_text(g.seconds), open, live: g.live,
+    })
+    if !open { return }
+    let order = [i for i in 0..g.members.len()]
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        let x = g.members[a]
+        let y = g.members[b]
+        let by = sort_value(sort, y.cpu, y.memory, y.seconds).cmp(sort_value(sort, x.cpu, x.memory, x.seconds))
+        if by == Ordering.Equal { y.memory.cmp(x.memory) } else { by }
+    }
+    for i in order {
+        let m = g.members[i]
+        rows.push(Row {
+            kind: .Member, key: "${g.key}/${m.name}/${m.doing.text()}", group: at,
+            name: if m.count == 1 { m.name.clone() } else { "${m.name} (${m.count})" },
+            doing: m.doing.text(), cpu: cpu_text(m.cpu), memory: memory_text(m.memory),
+            time: time_text(m.seconds), open: false, live: true,
+        })
+    }
+}
+
+pub fn build_rows(snap: Snap, open: Set<str>, sort: Sort) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let kinds = [Kind.FirstMate, Kind.App, Kind.Crew, Kind.Run, Kind.Container, Kind.Rest]
+    for kind in kinds {
+        let order = order_of(snap, kind, sort)
+        if order.is_empty() { continue }
+        if kind != Kind.App || rows.is_empty() {
+            if !rows.is_empty() { rows.push(plain_row(.Gap, "")) }
+            rows.push(plain_row(.Section, section_title(kind, snap)))
+        }
+        for at in order { push_group(mut rows, snap, at, sort, open.contains(snap.groups[at].key)) }
+    }
+    rows
+}
+
+priv fn plain_row(kind: RowKind, move name: str) -> Row {
+    Row { kind, key: "", group: 0, name, doing: "", cpu: "", memory: "", time: "", open: false, live: true }
+}
+
+priv fn can_select(r: Row) -> bool { r.kind == RowKind.Group || r.kind == RowKind.Member }
+
+priv fn place(s: State) -> u64 {
+    for i in 0..s.rows.len() {
+        if can_select(s.rows[i]) && s.rows[i].key == s.selected { return i }
+    }
+    for i in 0..s.rows.len() {
+        if can_select(s.rows[i]) { return i }
+    }
+    0
+}
+
+/// Builds the lines again and keeps the chosen one in view.
+pub fn State.refresh(mut s: State) {
+    let rows: Vec<Row> = []
+    if s.snap is .Some(snap) { rows = build_rows(snap, s.open, s.sort) }
+    s.rows = move rows
+    let at = place(s)
+    if at < s.rows.len() { s.selected = s.rows[at].key.clone() }
+    s.follow(at)
+}
+
+priv fn State.follow(mut s: State, at: u64) {
+    // The heading above the first line stays in view with it.
+    let top = if at <= 1 { 0 } else { at }
+    if top < s.first { s.first = top }
+    if at >= s.first + s.height { s.first = at + 1 - s.height }
+    let most = less(s.rows.len(), s.height)
+    if s.first > most { s.first = most }
+}
+
+pub fn State.move_by(mut s: State, down: bool, steps: u64) {
+    let at = place(s)
+    let left = steps
+    let i = at
+    while left > 0 {
+        if down && i + 1 >= s.rows.len() || !down && i == 0 { break }
+        i = if down { i + 1 } else { i - 1 }
+        if can_select(s.rows[i]) {
+            at = i
+            left -= 1
+        }
+    }
+    if at < s.rows.len() { s.selected = s.rows[at].key.clone() }
+    s.follow(at)
+}
+
+/// Opens or closes the chosen group; on a process line, closes the group it is in.
+pub fn State.toggle(mut s: State) {
+    let at = place(s)
+    if at >= s.rows.len() { return }
+    let key = ""
+    if s.snap is .Some(snap) {
+        let g = snap.groups[s.rows[at].group]
+        if g.members.is_empty() { return }
+        key = g.key.clone()
+    }
+    if s.open.contains(key) { let _ = s.open.remove(key) } else { let _ = s.open.insert(key.clone()) }
+    s.selected = move key
+    s.refresh()
+}
+
+/// Handles one key. Returns `.Quit`, `.Redraw` or `.None`.
+pub fn State.key(mut s: State, ev: terminal.Event) -> tui.Action {
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == 'q' || code == terminal.KEY_ESCAPE { return .Quit }
+    if code == 'c' && (mods & terminal.MOD_CTRL) != 0 { return .Quit }
+    if code == terminal.KEY_UP || code == 'k' { s.move_by(false, 1) }
+    else if code == terminal.KEY_DOWN || code == 'j' { s.move_by(true, 1) }
+    else if code == terminal.KEY_PAGE_UP { s.move_by(false, s.height) }
+    else if code == terminal.KEY_PAGE_DOWN { s.move_by(true, s.height) }
+    else if code == terminal.KEY_HOME || code == 'g' { s.move_by(false, s.rows.len()) }
+    else if code == terminal.KEY_END || code == 'G' { s.move_by(true, s.rows.len()) }
+    else if code == terminal.KEY_ENTER || code == ' ' { s.toggle() }
+    else if code == 'p' { s.paused = !s.paused }
+    else if code == 's' {
+        s.sort = match s.sort { .Processor => .Memory, .Memory => .Time, .Time => .Processor }
+        s.refresh()
+    } else { return .None }
+    .Redraw
+}
+
+/// Takes a new look unless the screen is held still.
+pub fn State.take(mut s: State, move snap: Snap) {
+    if s.paused && s.snap.is_some() { return }
+    s.snap = .Some(move snap)
+    s.refresh()
+}
+
+pub fn totals(snap: Snap) -> str {
+    let gib: u64 = 1_073_741_824
+    let swap = if snap.swap_used < gib { "" } else { "   Swap ${memory_text(snap.swap_used)}" }
+    "Processors ${snap.busy}% of ${snap.processors}   Memory ${snap.memory_used / gib} of ${snap.memory_total / gib} GB$swap"
+}
+
+pub fn missing(snap: Snap) -> str {
+    let out = ""
+    if !snap.tasks_known { out.push("Task names did not load. ") }
+    if !snap.line_known { out.push("The heavy-run line did not load. ") }
+    if !snap.boxes_known { out.push("Container names did not load. ") }
+    out.trim()
+}
+
+const DOING_SHARE: u8 = 5
+const NAME_SHARE: u8 = 4
+
+priv fn draw_cells<Msg>(mut v: tui.View<Msg>, name: str, doing: str, cpu: str, memory: str, time: str, ink: tui.InkPen, soft: tui.InkPen, bold: bool) {
+    v.text_untrusted(name, foreground: ink.foreground, attributes: ink.attributes, bold: bold, width: .FillWeight { weight: NAME_SHARE })
+    v.text_untrusted(doing, foreground: soft.foreground, attributes: soft.attributes, width: .FillWeight { weight: DOING_SHARE })
+    v.text(cpu, foreground: ink.foreground, attributes: ink.attributes, width: .fixed(6), align: .End)
+    v.text(memory, foreground: ink.foreground, attributes: ink.attributes, width: .fixed(9), align: .End)
+    v.text(time, foreground: soft.foreground, attributes: soft.attributes, width: .fixed(8), align: .End)
+}
+
+priv fn head(title: str, on: bool) -> str { if on { "$title ↓" } else { title.clone() } }
+
+priv fn draw_row<Msg>(mut v: tui.View<Msg>, r: Row, chosen: bool) {
+    let th = v.theme()
+    let back = if chosen { th.selected } else { tui.Color {} }
+    v.row(width: .Fill, height: .fixed(1), gap: 2, background: back) { v =>
+        match r.kind {
+            .Gap => v.text(""),
+            .Section => v.text(r.name, foreground: th.title.foreground, bold: true),
+            .Group => {
+                let mark = if r.memory.is_empty() { "  " } else if r.open { "▾ " } else { "▸ " }
+                let ink = if r.live { th.text } else { th.quiet }
+                draw_cells(mut v, "$mark${r.name}", r.doing, r.cpu, r.memory, r.time, ink, th.quiet, false)
+            },
+            .Member => draw_cells(mut v, "    ${r.name}", r.doing, r.cpu, r.memory, r.time, th.quiet, th.quiet, false),
+        }
+    }
+}
+
+pub fn draw<Msg>(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let tall = v.height().to_u64()
+    let list = if tall > 9 { tall - 8 } else { 1 }
+    if list != s.height {
+        s.height = list
+        let at = place(s)
+        s.follow(at)
+    }
+    let at = place(s)
+    v.col(width: .Fill, height: .Fill, padding: tui.Insets.x(1)) { v =>
+        let .Some(snap) = s.snap else {
+            v.text("Reading the running processes...", foreground: th.quiet.foreground)
+            return
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 3) { v =>
+            v.text(totals(snap), bold: true, width: .Fill)
+            if s.paused { v.text("Held still", foreground: th.warn.foreground, bold: true) }
+        }
+        v.text(missing(snap), foreground: th.warn.foreground, height: .fixed(1))
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+            draw_cells(mut v, "  Name", "Doing", head("CPU", s.sort == Sort.Processor), head("Memory", s.sort == Sort.Memory), head("Time", s.sort == Sort.Time), th.faint, th.faint, false)
+        }
+        v.col(width: .Fill, height: .fixed(list.to_u16())) { v =>
+            for i in s.first..std.num.min(s.rows.len(), s.first + list) { draw_row(mut v, s.rows[i], i == at) }
+        }
+        v.divider(foreground: th.border)
+        if at < s.rows.len() {
+            let g = snap.groups[s.rows[at].group]
+            v.text_untrusted(g.about, bold: true, height: .fixed(1), width: .Fill)
+            v.text_untrusted(g.note, foreground: th.quiet.foreground, height: .fixed(2), width: .Fill, wrap: true)
+        }
+        v.text("↑↓ choose   enter open or close   s sort   p hold still   q quit", foreground: th.faint.foreground, height: .fixed(1))
+    }
+}
+
+/// The same lines as plain text, for a pipe or a file.
+pub fn plain(snap: Snap, rows: Vec<Row>) -> str {
+    let out = "${totals(snap)}\n"
+    let gone = missing(snap)
+    if !gone.is_empty() { out.push("$gone\n") }
+    out.push("\n")
+    for r in rows {
+        match r.kind {
+            .Gap => out.push("\n"),
+            .Section => out.push("${r.name}\n"),
+            .Group | .Member => {
+                let name = terminal.sanitize(if r.kind == RowKind.Group { "  ${r.name}" } else { "      ${r.name}" })
+                let doing = terminal.sanitize(r.doing)
+                push_cell(mut out, ui.tokens.fit(name, 46, .Right), 48)
+                push_cell(mut out, ui.tokens.fit(doing, 58, .Right), 60)
+                push_end(mut out, r.cpu, 6)
+                push_end(mut out, r.memory, 10)
+                push_end(mut out, r.time, 9)
+                out.push("\n")
+            },
+        }
+    }
+    out
+}
+
+priv fn push_cell(mut out: str, cell: str, width: u64) {
+    out.push(cell)
+    for _i in 0..less(width, cell.str_width()) { out.push(" ") }
+}
+
+priv fn push_end(mut out: str, cell: str, width: u64) {
+    for _i in 0..less(width, cell.str_width()) { out.push(" ") }
+    out.push(cell)
+}

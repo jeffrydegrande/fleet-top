@@ -1,0 +1,177 @@
+/// Reads the running processes from `/proc`. Command lines go straight to `describe`; environments
+/// are never opened.
+namespace fleet_top
+
+/// Where a process belongs, read from its control group.
+@derive(Eq)
+pub enum Owner {
+    App,
+    Task { id: str },
+    Container { id: str },
+    Rest,
+}
+
+pub struct Proc {
+    pid: u64,
+    parent: u64,
+    name: str,
+    doing: Doing,
+    owner: Owner,
+    ticks: u64,
+    started: u64,
+    memory: u64,
+}
+
+pub struct Stat { comm: str, parent: u64, ticks: u64, started: u64, kernel: bool }
+
+/// The kernel counts processor time in hundredths of a second on every Linux this runs on.
+pub const TICKS: u64 = 100
+priv const PAGE: u64 = 4096
+priv const KERNEL_THREAD: u64 = 0x0020_0000
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s.trim()) ?? 0 }
+
+/// Parses `/proc/PID/stat`. The name sits in brackets and may hold spaces and brackets itself.
+pub fn parse_stat(text: str) -> Option<Stat> {
+    let open = text.find("(") ?? text.len()
+    let close = text.rfind(")") ?? 0
+    if close <= open { return .None }
+    let rest = std.text.split_whitespace(text[close + 1..text.len()])
+    if rest.len() < 20 { return .None }
+    .Some(Stat {
+        comm: text[open + 1..close].clone(),
+        parent: number(rest[1]),
+        ticks: number(rest[11]) + number(rest[12]),
+        started: number(rest[19]),
+        kernel: (number(rest[6]) & KERNEL_THREAD) != 0,
+    })
+}
+
+/// Memory only this process holds, in bytes: `/proc/PID/statm` resident pages less shared ones, so
+/// that a group's processes add up without counting shared pages twice.
+pub fn parse_statm(text: str) -> u64 {
+    let parts = std.text.split_whitespace(text)
+    if parts.len() < 3 { return 0 }
+    let resident = number(parts[1])
+    let shared = number(parts[2])
+    if shared >= resident { 0 } else { (resident - shared) * PAGE }
+}
+
+priv fn hex_after(s: str, mark: str) -> str {
+    let at = s.find(mark) ?? s.len()
+    if at == s.len() { return "" }
+    let from = at + mark.len()
+    let end = from
+    while end < s.len() && std.text.is_ascii_hexdigit(s.byte(end)) { end += 1 }
+    s[from..end].clone()
+}
+
+/// Names the owner from a control group path.
+pub fn owner_of(cgroup: str) -> Owner {
+    let task = hex_after(cgroup, "/infinitary-task-")
+    if task.len() == 8 { return .Task { id: task.clone() } }
+    let boxed = hex_after(cgroup, "/docker-")
+    if boxed.len() == 64 { return .Container { id: boxed.clone() } }
+    let nested = hex_after(cgroup, "/docker/")
+    if nested.len() == 64 { return .Container { id: nested.clone() } }
+    if cgroup.contains("infinitary") { return .App }
+    .Rest
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? []
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Puts together what the kernel's files say about one process; `.None` for a kernel thread or one
+/// that has just ended. `raw` is its command line, which goes no further than `describe`.
+pub fn make_proc(pid: u64, stat_text: str, statm: str, cgroup: str, raw: [u8]) -> Option<Proc> {
+    let .Some(stat) = parse_stat(stat_text) else { return .None }
+    if stat.kernel { return .None }
+    let label = describe(stat.comm, split_command(raw))
+    let owner = owner_of(cgroup)
+    if owner == Owner.Rest && label.name.starts_with("infinitary") { owner = .App }
+    let Label { name, doing } = move label
+    .Some(Proc {
+        pid,
+        parent: stat.parent,
+        name,
+        doing,
+        owner,
+        ticks: stat.ticks,
+        started: stat.started,
+        memory: parse_statm(statm),
+    })
+}
+
+priv fn read_proc(pid: u64) -> Option<Proc> needs { std.sys.Fs } {
+    let dir = "/proc/$pid"
+    let raw = std.sys.Fs.read("$dir/cmdline") ?? []
+    make_proc(pid, read_file("$dir/stat"), read_file("$dir/statm"), read_file("$dir/cgroup"), raw)
+}
+
+/// Every process except the kernel's own threads. One that ends while being read is left out.
+pub fn read_procs() -> Vec<Proc> needs { std.sys.Fs } {
+    let out: Vec<Proc> = []
+    let entries = std.sys.Fs.list("/proc") ?? []
+    for e in entries {
+        let pid = std.num.parse_u64(e.name) ?? 0
+        if pid == 0 { continue }
+        if read_proc(pid) is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Readings for the whole computer.
+@derive(Copy)
+pub struct Machine {
+    busy: u64 = 0,
+    total: u64 = 0,
+    processors: u64 = 0,
+    memory_used: u64 = 0,
+    memory_total: u64 = 0,
+    swap_used: u64 = 0,
+    uptime: u64 = 0,
+}
+
+priv fn kib_field(text: str, key: str) -> u64 {
+    for line in std.text.lines(text) {
+        if line.starts_with(key) {
+            let parts = std.text.split_whitespace(line)
+            return if parts.len() > 1 { number(parts[1]) * 1024 } else { 0 }
+        }
+    }
+    0
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn parse_machine(stat: str, meminfo: str, uptime: str) -> Machine {
+    let m = Machine {}
+    for line in std.text.lines(stat) {
+        if !line.starts_with("cpu") { break }
+        let parts = std.text.split_whitespace(line)
+        if parts[0] != "cpu" {
+            m.processors += 1
+            continue
+        }
+        for i in 1..std.num.min(parts.len(), 9) {
+            let n = number(parts[i])
+            m.total += n
+            if i != 4 && i != 5 { m.busy += n }
+        }
+    }
+    m.memory_total = kib_field(meminfo, "MemTotal:")
+    m.memory_used = less(m.memory_total, kib_field(meminfo, "MemAvailable:"))
+    m.swap_used = less(kib_field(meminfo, "SwapTotal:"), kib_field(meminfo, "SwapFree:"))
+    let whole = uptime.find(".") ?? 0
+    m.uptime = number(uptime[0..whole])
+    if uptime.len() >= whole + 3 {
+        m.uptime = m.uptime * TICKS + number(uptime[whole + 1..whole + 3])
+    }
+    m
+}
+
+pub fn read_machine() -> Machine needs { std.sys.Fs } {
+    parse_machine(read_file("/proc/stat"), read_file("/proc/meminfo"), read_file("/proc/uptime"))
+}
