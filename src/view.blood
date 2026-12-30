@@ -7,6 +7,10 @@ pub enum Sort { Processor, Memory, Time }
 @derive(Copy, Eq)
 pub enum RowKind { Gap, Section, Group, Member }
 
+/// How hard something works its computer. The screen gives each step its own color.
+@derive(Copy, Eq)
+pub enum Load { Idle, Light, High, Heavy }
+
 pub struct Row {
     kind: RowKind,
     key: str,
@@ -16,6 +20,8 @@ pub struct Row {
     cpu: str,
     memory: str,
     time: str,
+    cpu_load: Load,
+    memory_load: Load,
     open: bool,
     live: bool,
 }
@@ -57,6 +63,19 @@ pub fn time_text(seconds: u64) -> str {
     if hours < 24 { return "${hours}h ${minutes % 60}m" }
     "${hours / 24}d ${hours % 24}h"
 }
+
+priv fn load_of(used: u64, high: u64, heavy: u64) -> Load {
+    if used == 0 { .Idle } else if used >= heavy { .Heavy } else if used >= high { .High } else { .Light }
+}
+
+/// High from one whole processor, heavy from half of the computer's. `tenths` is as `Group.cpu`.
+pub fn cpu_load(tenths: u64, processors: u64) -> Load { load_of(tenths, 1000, std.num.max(processors * 500, 1000)) }
+
+/// High from an eighth of the computer's memory, heavy from half.
+pub fn memory_load(bytes: u64, total: u64) -> Load { load_of(bytes, total / 8, total / 2) }
+
+/// The whole computer: high from three quarters in use, heavy from nine tenths.
+pub fn whole_load(used: u64, total: u64) -> Load { load_of(used, total * 3 / 4, total * 9 / 10) }
 
 /// Processor use is compared in steps of a tenth of a processor, so near-idle lines keep still.
 priv fn sort_value(sort: Sort, cpu: u64, memory: u64, seconds: u64) -> u64 {
@@ -105,7 +124,8 @@ priv fn push_group(mut rows: Vec<Row>, snap: Snap, at: u64, sort: Sort, open: bo
         kind: .Group, key: g.key.clone(), group: at, name: g.title.clone(), doing: g.doing.clone(),
         cpu: if empty { "" } else { cpu_text(g.cpu) },
         memory: if empty { "" } else { memory_text(g.memory) },
-        time: time_text(g.seconds), open, live: g.live,
+        time: time_text(g.seconds), cpu_load: cpu_load(g.cpu, snap.processors),
+        memory_load: memory_load(g.memory, snap.memory_total), open, live: g.live,
     })
     if !open { return }
     let order = [i for i in 0..g.members.len()]
@@ -121,7 +141,8 @@ priv fn push_group(mut rows: Vec<Row>, snap: Snap, at: u64, sort: Sort, open: bo
             kind: .Member, key: "${g.key}/${m.name}/${m.doing.text()}", group: at,
             name: if m.count == 1 { m.name.clone() } else { "${m.name} (${m.count})" },
             doing: m.doing.text(), cpu: cpu_text(m.cpu), memory: memory_text(m.memory),
-            time: time_text(m.seconds), open: false, live: true,
+            time: time_text(m.seconds), cpu_load: cpu_load(m.cpu, snap.processors),
+            memory_load: memory_load(m.memory, snap.memory_total), open: false, live: true,
         })
     }
 }
@@ -142,7 +163,7 @@ pub fn build_rows(snap: Snap, open: Set<str>, sort: Sort) -> Vec<Row> {
 }
 
 priv fn plain_row(kind: RowKind, move name: str) -> Row {
-    Row { kind, key: "", group: 0, name, doing: "", cpu: "", memory: "", time: "", open: false, live: true }
+    Row { kind, key: "", group: 0, name, doing: "", cpu: "", memory: "", time: "", cpu_load: .Idle, memory_load: .Idle, open: false, live: true }
 }
 
 priv fn can_select(r: Row) -> bool { r.kind == RowKind.Group || r.kind == RowKind.Member }
@@ -235,10 +256,14 @@ pub fn State.take(mut s: State, move snap: Snap) {
     s.refresh()
 }
 
+const GIB: u64 = 1_073_741_824
+
+priv fn processor_total(snap: Snap) -> str { "${snap.busy}% of ${snap.processors}" }
+priv fn memory_total(snap: Snap) -> str { "${snap.memory_used / GIB} of ${snap.memory_total / GIB} GB" }
+priv fn swap_total(snap: Snap) -> str { if snap.swap_used < GIB { "" } else { "   Swap ${memory_text(snap.swap_used)}" } }
+
 pub fn totals(snap: Snap) -> str {
-    let gib: u64 = 1_073_741_824
-    let swap = if snap.swap_used < gib { "" } else { "   Swap ${memory_text(snap.swap_used)}" }
-    "Processors ${snap.busy}% of ${snap.processors}   Memory ${snap.memory_used / gib} of ${snap.memory_total / gib} GB$swap"
+    "Processors ${processor_total(snap)}   Memory ${memory_total(snap)}${swap_total(snap)}"
 }
 
 pub fn missing(snap: Snap) -> str {
@@ -252,15 +277,67 @@ pub fn missing(snap: Snap) -> str {
 const DOING_SHARE: u8 = 5
 const NAME_SHARE: u8 = 4
 
-priv fn draw_cells<Msg>(mut v: tui.View<Msg>, name: str, doing: str, cpu: str, memory: str, time: str, ink: tui.InkPen, soft: tui.InkPen, bold: bool) {
-    v.text_untrusted(name, foreground: ink.foreground, attributes: ink.attributes, bold: bold, width: .FillWeight { weight: NAME_SHARE })
-    v.text_untrusted(doing, foreground: soft.foreground, attributes: soft.attributes, width: .FillWeight { weight: DOING_SHARE })
-    v.text(cpu, foreground: ink.foreground, attributes: ink.attributes, width: .fixed(6), align: .End)
-    v.text(memory, foreground: ink.foreground, attributes: ink.attributes, width: .fixed(9), align: .End)
-    v.text(time, foreground: soft.foreground, attributes: soft.attributes, width: .fixed(8), align: .End)
+/// Colors come from the terminal library's theme, so they follow a light or dark screen and
+/// `NO_COLOR`. Every color repeats what a word or number already says.
+priv fn load_ink(th: tui.Theme, load: Load) -> tui.InkPen {
+    match load { .Idle => th.faint, .Light => th.ok, .High => th.warn, .Heavy => th.danger }
+}
+
+struct Inks { name: tui.InkPen, doing: tui.InkPen, cpu: tui.InkPen, memory: tui.InkPen, time: tui.InkPen }
+
+priv fn row_inks(th: tui.Theme, r: Row) -> Inks {
+    let name = if r.kind == RowKind.Group && r.live { th.text } else { th.quiet }
+    Inks {
+        name,
+        doing: if r.live { th.quiet } else { th.warn },
+        cpu: load_ink(th, r.cpu_load),
+        // Most memory use is ordinary, so only a large share stands out.
+        memory: if r.memory_load == Load.High || r.memory_load == Load.Heavy { load_ink(th, r.memory_load) } else { name },
+        time: th.quiet,
+    }
+}
+
+priv fn draw_cells<Msg>(mut v: tui.View<Msg>, name: str, doing: str, cpu: str, memory: str, time: str, inks: Inks) {
+    v.text_untrusted(name, foreground: inks.name.foreground, attributes: inks.name.attributes, width: .FillWeight { weight: NAME_SHARE })
+    v.text_untrusted(doing, foreground: inks.doing.foreground, attributes: inks.doing.attributes, width: .FillWeight { weight: DOING_SHARE })
+    v.text(cpu, foreground: inks.cpu.foreground, attributes: inks.cpu.attributes, width: .fixed(6), align: .End)
+    v.text(memory, foreground: inks.memory.foreground, attributes: inks.memory.attributes, width: .fixed(9), align: .End)
+    v.text(time, foreground: inks.time.foreground, attributes: inks.time.attributes, width: .fixed(8), align: .End)
 }
 
 priv fn head(title: str, on: bool) -> str { if on { "$title ↓" } else { title.clone() } }
+
+priv fn draw_head<Msg>(mut v: tui.View<Msg>, sort: Sort) {
+    let th = v.theme()
+    let inks = Inks { name: th.faint, doing: th.faint, cpu: th.faint, memory: th.faint, time: th.faint }
+    match sort { .Processor => { inks.cpu = th.link }, .Memory => { inks.memory = th.link }, .Time => { inks.time = th.link } }
+    draw_cells(mut v, "  Name", "Doing", head("CPU", sort == Sort.Processor), head("Memory", sort == Sort.Memory), head("Time", sort == Sort.Time), inks)
+}
+
+priv fn draw_totals<Msg>(mut v: tui.View<Msg>, snap: Snap) {
+    let th = v.theme()
+    let processors = load_ink(th, whole_load(snap.busy, 100))
+    let memory = load_ink(th, whole_load(snap.memory_used, snap.memory_total))
+    v.rich(bold: true, width: .Fill) { v =>
+        v.span("Processors ")
+        v.span(processor_total(snap), foreground: processors.foreground, attributes: processors.attributes, bold: true)
+        v.span("   Memory ")
+        v.span(memory_total(snap), foreground: memory.foreground, attributes: memory.attributes, bold: true)
+        v.span(swap_total(snap))
+    }
+}
+
+const KEYS: [(str, str); 5] = [("↑↓", "choose"), ("enter", "open or close"), ("s", "sort"), ("p", "hold still"), ("q", "quit")]
+
+priv fn draw_keys<Msg>(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.rich(height: .fixed(1), width: .Fill) { v =>
+        for (key, does) in KEYS {
+            v.span(key, foreground: th.link.foreground, attributes: th.link.attributes)
+            v.span(" $does   ", foreground: th.faint.foreground, attributes: th.faint.attributes)
+        }
+    }
+}
 
 priv fn draw_row<Msg>(mut v: tui.View<Msg>, r: Row, chosen: bool) {
     let th = v.theme()
@@ -268,13 +345,12 @@ priv fn draw_row<Msg>(mut v: tui.View<Msg>, r: Row, chosen: bool) {
     v.row(width: .Fill, height: .fixed(1), gap: 2, background: back) { v =>
         match r.kind {
             .Gap => v.text(""),
-            .Section => v.text(r.name, foreground: th.title.foreground, bold: true),
+            .Section => v.text(r.name, foreground: th.link.foreground, attributes: th.link.attributes, bold: true),
             .Group => {
                 let mark = if r.memory.is_empty() { "  " } else if r.open { "▾ " } else { "▸ " }
-                let ink = if r.live { th.text } else { th.quiet }
-                draw_cells(mut v, "$mark${r.name}", r.doing, r.cpu, r.memory, r.time, ink, th.quiet, false)
+                draw_cells(mut v, "$mark${r.name}", r.doing, r.cpu, r.memory, r.time, row_inks(th, r))
             },
-            .Member => draw_cells(mut v, "    ${r.name}", r.doing, r.cpu, r.memory, r.time, th.quiet, th.quiet, false),
+            .Member => draw_cells(mut v, "    ${r.name}", r.doing, r.cpu, r.memory, r.time, row_inks(th, r)),
         }
     }
 }
@@ -295,12 +371,12 @@ pub fn draw<Msg>(mut s: State, mut v: tui.View<Msg>) {
             return
         }
         v.row(width: .Fill, height: .fixed(1), gap: 3) { v =>
-            v.text(totals(snap), bold: true, width: .Fill)
+            draw_totals(mut v, snap)
             if s.paused { v.text("Held still", foreground: th.warn.foreground, bold: true) }
         }
         v.text(missing(snap), foreground: th.warn.foreground, height: .fixed(1))
         v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
-            draw_cells(mut v, "  Name", "Doing", head("CPU", s.sort == Sort.Processor), head("Memory", s.sort == Sort.Memory), head("Time", s.sort == Sort.Time), th.faint, th.faint, false)
+            draw_head(mut v, s.sort)
         }
         v.col(width: .Fill, height: .fixed(list.to_u16())) { v =>
             for i in s.first..std.num.min(s.rows.len(), s.first + list) { draw_row(mut v, s.rows[i], i == at) }
@@ -311,7 +387,7 @@ pub fn draw<Msg>(mut s: State, mut v: tui.View<Msg>) {
             v.text_untrusted(g.about, bold: true, height: .fixed(1), width: .Fill)
             v.text_untrusted(g.note, foreground: th.quiet.foreground, height: .fixed(2), width: .Fill, wrap: true)
         }
-        v.text("↑↓ choose   enter open or close   s sort   p hold still   q quit", foreground: th.faint.foreground, height: .fixed(1))
+        draw_keys(mut v)
     }
 }
 
