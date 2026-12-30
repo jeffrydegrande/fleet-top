@@ -60,6 +60,9 @@ list of wordings, such as "Go tests" or "Works with Git". To add a tool, add its
   lower than what other tools show.
 - **Time** is the age of the oldest process in the group. For a heavy run it is how long it has run,
   or how long it has waited.
+- **Colors** show load. For a group or process, green is light use, amber is one whole processor or an
+  eighth of the memory, and red is half the computer. At the top, amber starts at three quarters in
+  use and red at nine tenths. A heavy run that waits is amber too. Set `NO_COLOR=1` to turn colors off.
 - A heavy run's processes also count in its task, because they belong to both.
 
 ## Work on it

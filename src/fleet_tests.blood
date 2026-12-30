@@ -94,6 +94,29 @@ test "the demo shows every part of the screen" {
     assert text == plain(again, build_rows(again, Set.new<str>(), .Processor))
 }
 
+/// How the terminal is told to write `text` in the theme's color `ink`.
+priv fn inked(ink: tui.InkPen, text: str) -> str {
+    let c = ink.foreground.raw()
+    "38;2;${(c >> 16) & 255};${(c >> 8) & 255};${c & 255}m$text"
+}
+
+// The screen has some color. A group past one whole processor and a waiting heavy run stand out from
+// light use.
+test "busy, light and waiting lines have their own colors" {
+    let snap = arrange(reading("4803.32 23244.43\n", 100), Before.of(reading("4801.32 23240.10\n", 0)))
+    // The computer in the reading has two processors, so 150% would be heavy there.
+    snap.processors = 4
+    let s = State.new()
+    s.take(move snap)
+    let app = tui.TestApp.new<Msg>(120, 30)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    let th = tui.Theme.dark(.Truecolor)
+    let sent = app.ansi_str()
+    assert sent.contains(inked(th.warn, "150%"))
+    assert sent.contains(inked(th.ok, "50%"))
+    assert sent.contains(inked(th.warn, "Waits"))
+}
+
 /// Letters and digits no fixed wording holds, so finding five in a row on the screen is a leak.
 priv fn secret(mut t: std.Tape) -> str {
     let out = ""
